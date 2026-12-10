@@ -357,18 +357,43 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
+// 提取 undici fetch 网络错误的底层错误码（如 ETIMEDOUT / ECONNRESET / ECONNREFUSED）
+function causeCode(error: unknown): string {
+  const cause = (error as { cause?: { code?: string } })?.cause;
+  return cause?.code ? ` [${cause.code}]` : "";
+}
+
 export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
   try {
     const proto = (req.headers["x-forwarded-proto"] as string) || "https";
     const host = (req.headers.host as string) || "localhost";
     const url = new URL(req.url || "/", `${proto}://${host}`);
 
-    // 诊断模式：?ping=1 只检查函数运行时，不访问 CMS
+    // 诊断模式：?ping=1 只检查函数运行时；?ping=net 额外测试 CMS 连通性
     if (url.searchParams.get("ping")) {
       let md5ok = false;
       try {
         md5ok = md5("ping").length === 32;
       } catch { md5ok = false; }
+
+      let cms: Record<string, unknown> | null = null;
+      if (url.searchParams.get("ping") === "net") {
+        const t0 = Date.now();
+        try {
+          const r = await fetch("http://c-cms.eifini.com:9923/index.aspx?eid=52846&sybcode=FQ01", {
+            signal: AbortSignal.timeout(10000),
+          });
+          cms = { ok: true, status: r.status, ms: Date.now() - t0 };
+        } catch (e) {
+          cms = {
+            ok: false,
+            code: (e as { cause?: { code?: string } })?.cause?.code || null,
+            err: e instanceof Error ? e.message : String(e),
+            ms: Date.now() - t0,
+          };
+        }
+      }
+
       sendJson(res, 200, {
         success: true,
         data: {
@@ -376,6 +401,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           fetch: typeof fetch === "function",
           md5: md5ok,
           region: process.env.VERCEL_REGION || null,
+          cms,
         },
       });
       return;
@@ -491,7 +517,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const stack = error instanceof Error ? (error.stack || "").split("\n").slice(0, 3).join(" | ") : "";
     sendJson(res, 500, {
       error: "服务器内部错误",
-      message: msg + (stack ? ` @ ${stack}` : ""),
+      message: msg + causeCode(error) + (stack ? ` @ ${stack}` : ""),
     });
   }
 }
