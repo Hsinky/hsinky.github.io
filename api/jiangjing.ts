@@ -1,12 +1,14 @@
 /**
- * 完成率看板 API（Vercel Serverless Function）
+ * 完成率看板 API（Vercel Serverless Function，Node.js 风格 handler）
  * 从 ai-next/src/app/api/jiangjing/route.ts 移植：
- * - NextResponse 换成标准 Response（非 Next.js 环境）
- * - 其余逻辑（MD5 签名、神裤周累计、代理分支）保持一致
+ * - 使用经典 (req, res) 签名，避免 Web 标准 Request/Response 在部分运行时的兼容性问题
+ * - 全部逻辑包进兜底 try/catch，出错时返回可读 JSON（而不是 Vercel 的 "A server error has occurred"）
+ * - 支持 ?ping=1 诊断模式：只检查函数运行时，不访问 CMS
  *
  * 路由：GET /api/jiangjing?date=2026-05-06 ~ 2026-05-06&shenku=50881 52661
  */
 import { createHash } from "crypto";
+import type { IncomingMessage, ServerResponse } from "http";
 
 export const maxDuration = 60;
 
@@ -249,11 +251,11 @@ async function getAreaGUID(): Promise<string> {
   return process.env.AREA_GUID || "4fe1414d75434e67bb1a7d188a1ada48";
 }
 
-// 转换响应格式并返回 JSON Response
-function transformResponse(
+// 转换 CMS/代理响应为前端需要的 JSON 结构
+function buildResponseData(
   data: Record<string, unknown>,
   shenku: ShenkuData | null = null,
-): Response {
+): Record<string, unknown> {
   // 代理返回的格式: { A007: { d: "..." }, A008: { d: "..." }, ... }
   // 需要解析 JSON 字符串
   const parseA007 = typeof data.A007 === 'string' ? JSON.parse(data.A007) : data.A007;
@@ -332,7 +334,7 @@ function transformResponse(
   const failedClean = failedStores.map(cleanName);
   const storeAnalysis = passedClean.join("/") + "✅\n" + failedClean.join("/") + "❌";
 
-  return Response.json({
+  return {
     success: true,
     data: {
       completionRate,
@@ -345,62 +347,92 @@ function transformResponse(
       storeAnalysis,
       shenku,
     },
-  });
+  };
 }
 
-export default async function handler(request: Request): Promise<Response> {
-  const url = new URL(request.url);
-  const dateParam = url.searchParams.get("date");
-  const date = dateParam || getTodayDateRange();
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.statusCode = status;
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store");
+  res.end(JSON.stringify(payload));
+}
 
-  const singleDate = date.includes(" ~ ") ? date.split(" ~ ")[0] : date;
+export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  try {
+    const proto = (req.headers["x-forwarded-proto"] as string) || "https";
+    const host = (req.headers.host as string) || "localhost";
+    const url = new URL(req.url || "/", `${proto}://${host}`);
 
-  // 神裤目标：货号模糊关键字（可选参数 shenku）
-  const shenkuKeyword = (url.searchParams.get("shenku") || "").trim();
-  const shenkuData = shenkuKeyword
-    ? await getShenkuData(shenkuKeyword, singleDate)
-    : null;
-  if (shenkuKeyword) {
-    console.log('[API] shenku keyword:', shenkuKeyword, '->', JSON.stringify(shenkuData));
-  }
+    // 诊断模式：?ping=1 只检查函数运行时，不访问 CMS
+    if (url.searchParams.get("ping")) {
+      let md5ok = false;
+      try {
+        md5ok = md5("ping").length === 32;
+      } catch { md5ok = false; }
+      sendJson(res, 200, {
+        success: true,
+        data: {
+          node: process.version,
+          fetch: typeof fetch === "function",
+          md5: md5ok,
+          region: process.env.VERCEL_REGION || null,
+        },
+      });
+      return;
+    }
 
-  // 检查是否使用代理
-  const proxyUrl = process.env.PROXY_URL;
-  const useProxy = process.env.USE_PROXY === "true" || !!proxyUrl;
+    if (typeof fetch !== "function") {
+      sendJson(res, 500, {
+        error: "Node 运行时缺少 fetch",
+        message: `Node ${process.version} 没有全局 fetch，请在 Vercel 项目 Settings → Node.js Version 调到 20 或 22 后重新部署`,
+      });
+      return;
+    }
 
-  if (useProxy && proxyUrl) {
-    try {
+    const dateParam = url.searchParams.get("date");
+    const date = dateParam || getTodayDateRange();
+
+    const singleDate = date.includes(" ~ ") ? date.split(" ~ ")[0] : date;
+
+    // 神裤目标：货号模糊关键字（可选参数 shenku）
+    const shenkuKeyword = (url.searchParams.get("shenku") || "").trim();
+    const shenkuData = shenkuKeyword
+      ? await getShenkuData(shenkuKeyword, singleDate)
+      : null;
+    if (shenkuKeyword) {
+      console.log('[API] shenku keyword:', shenkuKeyword, '->', JSON.stringify(shenkuData));
+    }
+
+    // 检查是否使用代理
+    const proxyUrl = process.env.PROXY_URL;
+    const useProxy = process.env.USE_PROXY === "true" || !!proxyUrl;
+
+    if (useProxy && proxyUrl) {
+      console.log('[API] Using proxy');
       const response = await fetch(proxyUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ date }),
       });
       const data = await response.json();
-      return transformResponse(data, shenkuData);
-    } catch (error) {
-      console.error('[API] Proxy error:', error);
-      return Response.json(
-        { error: "Proxy request failed", message: error instanceof Error ? error.message : "Unknown error" },
-        { status: 500 }
-      );
+      sendJson(res, 200, buildResponseData(data, shenkuData));
+      return;
     }
-  }
 
-  // 直接调用外部 API
-  const area_guid = await getAreaGUID();
-  const cookies = `outusertime=${encodeURIComponent(date)}; outxai=1`;
+    // 直接调用外部 API
+    const area_guid = await getAreaGUID();
+    const cookies = `outusertime=${encodeURIComponent(date)}; outxai=1`;
 
-  const userno = "1928154";
-  const userdq = "1928154";
-  const usernamedq = "蒋静";
-  const sybcode = "FQ01";
-  const isuser = "0";
+    const userno = "1928154";
+    const userdq = "1928154";
+    const usernamedq = "蒋静";
+    const sybcode = "FQ01";
+    const isuser = "0";
 
-  const dppx = "0";
-  const createMd5 = (type: string) =>
-    md5(userno + userdq + "" + singleDate + type + area_guid + sybcode + isuser + dppx);
+    const dppx = "0";
+    const createMd5 = (type: string) =>
+      md5(userno + userdq + "" + singleDate + type + area_guid + sybcode + isuser + dppx);
 
-  try {
     const md5A007 = createMd5("A007");
     const md5A008 = createMd5("A008");
     const md5A019 = createMd5("A019");
@@ -443,7 +475,7 @@ export default async function handler(request: Request): Promise<Response> {
     ]);
     const dataA024 = responseA024 ? await responseA024.json().catch(() => null) : null;
 
-    return transformResponse(
+    sendJson(res, 200, buildResponseData(
       {
         A007: dataA007.d,
         A008: dataA008.d,
@@ -452,15 +484,14 @@ export default async function handler(request: Request): Promise<Response> {
         A024: dataA024 ? dataA024.d : null,
       },
       shenkuData,
-    );
+    ));
   } catch (error) {
-    console.error('[API] Error:', error);
-    return Response.json(
-      {
-        error: "Internal server error",
-        message: error instanceof Error ? error.message : "Unknown error",
-      },
-      { status: 500 }
-    );
+    console.error('[API] handler error:', error);
+    const msg = error instanceof Error ? error.message : String(error);
+    const stack = error instanceof Error ? (error.stack || "").split("\n").slice(0, 3).join(" | ") : "";
+    sendJson(res, 500, {
+      error: "服务器内部错误",
+      message: msg + (stack ? ` @ ${stack}` : ""),
+    });
   }
 }
