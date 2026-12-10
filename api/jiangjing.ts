@@ -251,22 +251,30 @@ async function getAreaGUID(): Promise<string> {
   return process.env.AREA_GUID || "4fe1414d75434e67bb1a7d188a1ada48";
 }
 
+// 兼容三种形态：".d" 字符串、{ d: "..." } 对象（Go 代理返回的 RawMessage）、已解析对象
+function parseList(value: unknown): DataList | null {
+  try {
+    if (typeof value === "string") return JSON.parse(value) as DataList;
+    if (value && typeof value === "object") {
+      const obj = value as Record<string, unknown>;
+      if (typeof obj.d === "string") return JSON.parse(obj.d) as DataList;
+      return value as DataList;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 // 转换 CMS/代理响应为前端需要的 JSON 结构
 function buildResponseData(
   data: Record<string, unknown>,
   shenku: ShenkuData | null = null,
 ): Record<string, unknown> {
-  // 代理返回的格式: { A007: { d: "..." }, A008: { d: "..." }, ... }
-  // 需要解析 JSON 字符串
-  const parseA007 = typeof data.A007 === 'string' ? JSON.parse(data.A007) : data.A007;
-  const parseA008 = typeof data.A008 === 'string' ? JSON.parse(data.A008) : data.A008;
-  const parseA019 = typeof data.A019 === 'string' ? JSON.parse(data.A019) : data.A019;
-  const parseA016 = typeof data.A016 === 'string' ? JSON.parse(data.A016) : data.A016;
-
-  const listA007: DataList = typeof parseA007 === 'string' ? JSON.parse(parseA007) : parseA007;
-  const listA008: DataList = typeof parseA008 === 'string' ? JSON.parse(parseA008) : parseA008;
-  const listA019: DataList = typeof parseA019 === 'string' ? JSON.parse(parseA019) : parseA019;
-  const listA016: DataList = typeof parseA016 === 'string' ? JSON.parse(parseA016) : parseA016;
+  const listA007 = parseList(data.A007);
+  const listA008 = parseList(data.A008);
+  const listA019 = parseList(data.A019);
+  const listA016 = parseList(data.A016);
 
   const targetAmount = listA007?.A007?.AMOUNT || listA007?.AMOUNT || "0";
   const posAmount = listA008?.A008?.POS_AMOUNT || listA008?.POS_AMOUNT || "0";
@@ -307,12 +315,8 @@ function buildResponseData(
   }
 
   // 解析 A024 店铺排名
-  const parseA024 = typeof data.A024 === 'string' ? JSON.parse(data.A024) : data.A024;
-  let storeList: StoreItem[] = [];
-  if (parseA024) {
-    const parsed = typeof parseA024 === 'string' ? JSON.parse(parseA024) : parseA024;
-    storeList = parsed?.A024 || [];
-  }
+  const listA024 = parseList(data.A024);
+  const storeList: StoreItem[] = listA024?.A024 || [];
 
   // 按完成率分组店铺
   const passedStores: string[] = [];
@@ -420,28 +424,31 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
     const singleDate = date.includes(" ~ ") ? date.split(" ~ ")[0] : date;
 
-    // 神裤目标：货号模糊关键字（可选参数 shenku）
-    const shenkuKeyword = (url.searchParams.get("shenku") || "").trim();
-    const shenkuData = shenkuKeyword
-      ? await getShenkuData(shenkuKeyword, singleDate)
-      : null;
-    if (shenkuKeyword) {
-      console.log('[API] shenku keyword:', shenkuKeyword, '->', JSON.stringify(shenkuData));
-    }
-
-    // 检查是否使用代理
+    // 检查是否使用代理（国内中转）
     const proxyUrl = process.env.PROXY_URL;
     const useProxy = process.env.USE_PROXY === "true" || !!proxyUrl;
+
+    // 神裤目标：货号模糊关键字（可选参数 shenku）
+    // 直连模式下由本函数查询 CMS；代理模式下由中转查询并随响应返回
+    const shenkuKeyword = (url.searchParams.get("shenku") || "").trim();
+    const shenkuData = !useProxy && shenkuKeyword
+      ? await getShenkuData(shenkuKeyword, singleDate)
+      : null;
+    if (!useProxy && shenkuKeyword) {
+      console.log('[API] shenku keyword:', shenkuKeyword, '->', JSON.stringify(shenkuData));
+    }
 
     if (useProxy && proxyUrl) {
       console.log('[API] Using proxy');
       const response = await fetch(proxyUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ date }),
+        body: JSON.stringify(shenkuKeyword ? { date, shenku: shenkuKeyword } : { date }),
       });
-      const data = await response.json();
-      sendJson(res, 200, buildResponseData(data, shenkuData));
+      const data = (await response.json()) as Record<string, unknown> & { shenku?: ShenkuData };
+      const { shenku: proxyShenku, ...cms } = data;
+      const shenku = shenkuKeyword ? (proxyShenku ?? null) : null;
+      sendJson(res, 200, buildResponseData(cms, shenku));
       return;
     }
 
